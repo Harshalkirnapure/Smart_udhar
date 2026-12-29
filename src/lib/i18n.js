@@ -13,6 +13,7 @@ const en = {
   'nav.parties': 'Parties',
   'nav.settings': 'Settings',
   'nav.logout': 'Log out',
+  'nav.loggedIn': 'Logged in: {name}',
   'lang.label': 'Language',
 
   'login.title': 'Log in to your business',
@@ -246,6 +247,7 @@ const hi = {
   'nav.parties': 'पार्टी',
   'nav.settings': 'सेटिंग',
   'nav.logout': 'बाहर निकलें',
+  'nav.loggedIn': 'लॉग इन: {name}',
   'lang.label': 'भाषा',
 
   'login.title': 'अपना खाता खोलें',

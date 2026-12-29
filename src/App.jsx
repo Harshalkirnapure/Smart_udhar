@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { api, errText, getToken, setToken } from './api.js'
+import { api, errText, getToken, getUser, setToken } from './api.js'
 import { LANGUAGES, useLang } from './lib/i18n.js'
 import Dashboard from './components/Dashboard.jsx'
 import Customers from './components/Customers.jsx'
@@ -296,6 +296,9 @@ export default function App() {
     return <div className="p-10 text-center text-slate-500">{t('app.loading')}</div>
   }
 
+  const user = getUser()
+  const userName = user ? (user.role === 'owner' ? t('set.roleOwner') : user.name || user.sub) : ''
+
   const selectedSummary = selectedCustomerId
     ? overview.customers.find((c) => c.id === selectedCustomerId)
     : null
@@ -328,6 +331,11 @@ export default function App() {
                 {t(item.labelKey)}
               </button>
             ))}
+            {userName && (
+              <span className="ml-1 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-medium text-slate-700">
+                {t('nav.loggedIn', { name: userName })}
+              </span>
+            )}
             <button
               onClick={logout}
               className="ml-1 rounded-lg px-3 py-1.5 text-sm font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-900"
