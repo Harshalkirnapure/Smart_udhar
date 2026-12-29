@@ -187,12 +187,10 @@ function StaffSection() {
             <li key={u.username} className="flex flex-wrap items-center gap-2 px-3 py-2.5">
               <div className="min-w-0 flex-1">
                 <div className="text-sm font-medium text-slate-900">
-                  {u.name}{' '}
+                  {u.role === 'owner' ? t('set.roleOwner') : u.name}{' '}
                   <span className="text-xs font-normal text-slate-500">({u.username})</span>
                 </div>
-                <div className="text-xs text-slate-500">
-                  {u.role === 'owner' ? t('set.roleOwner') : t('set.roleStaff')}
-                </div>
+                {u.role !== 'owner' && <div className="text-xs text-slate-500">{t('set.roleStaff')}</div>}
               </div>
               <button
                 type="button"
