@@ -1,0 +1,30 @@
+@import "tailwindcss";
+
+html {
+  font-size: 17px;
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  background: #f4f6fb;
+  color: #0f172a;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Nirmala UI", "Noto Sans Devanagari", Roboto, sans-serif;
+}
+
+button {
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+input,
+select,
+textarea {
+  font-size: 16px;
+}
+
+/* Bigger tap area on phones and tablets. */
+@media (pointer: coarse) {
+  button {
+    min-height: 44px;
+  }
+}
