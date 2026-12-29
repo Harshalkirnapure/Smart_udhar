@@ -62,9 +62,27 @@ async function request(url, options = {}) {
   return data
 }
 
+// Read the logged-in user (username, name, role) from the token.
+export function getUser() {
+  const token = getToken()
+  if (!token) return null
+  try {
+    const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+    const pad = part.length % 4 ? '='.repeat(4 - (part.length % 4)) : ''
+    return JSON.parse(atob(part + pad))
+  } catch {
+    return null
+  }
+}
+
 export const api = {
   login: (username, password) =>
     request('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
+  listUsers: () => request('/api/users'),
+  addUser: (body) => request('/api/users', { method: 'POST', body: JSON.stringify(body) }),
+  changePassword: (username, body) =>
+    request(`/api/users/${encodeURIComponent(username)}/password`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteUser: (username) => request(`/api/users/${encodeURIComponent(username)}`, { method: 'DELETE' }),
   overview: () => request('/api/overview'),
   customer: (id) => request(`/api/customers/${id}`),
   statementPdfUrl: (id) => `${API_BASE}/api/customers/${id}/statement.pdf`,

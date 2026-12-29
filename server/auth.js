@@ -37,3 +37,19 @@ export function passwordMatches(input, expected) {
   const b = crypto.createHash('sha256').update(String(expected ?? '')).digest()
   return crypto.timingSafeEqual(a, b)
 }
+
+// Store passwords as salted scrypt hashes: "scrypt:<salt>:<hash>".
+export function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex')
+  const hash = crypto.scryptSync(String(password ?? ''), salt, 32).toString('hex')
+  return `scrypt:${salt}:${hash}`
+}
+
+export function verifyPassword(input, stored) {
+  if (!stored || typeof stored !== 'string') return false
+  const parts = stored.split(':')
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false
+  const hash = crypto.scryptSync(String(input ?? ''), parts[1], 32)
+  const expected = Buffer.from(parts[2], 'hex')
+  return hash.length === expected.length && crypto.timingSafeEqual(hash, expected)
+}

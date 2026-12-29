@@ -4,7 +4,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { buildStatementPdf } from './statement.js'
-import { createToken, verifyToken, passwordMatches } from './auth.js'
+import { createToken, verifyToken, passwordMatches, hashPassword, verifyPassword } from './auth.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const root = path.join(__dirname, '..')
@@ -47,6 +47,7 @@ const billsCol = mdb.collection('bills')
 const paymentsCol = mdb.collection('payments')
 const remindersCol = mdb.collection('reminders')
 const countersCol = mdb.collection('counters')
+const usersCol = mdb.collection('users')
 
 async function nextId(name, session) {
   const r = await countersCol.findOneAndUpdate(
@@ -136,6 +137,28 @@ async function seedIfEmpty() {
   await addBill(ids['Verma Hardware'], 'VH-85', 9000, addDays(today, -4), addDays(today, 6), 'Cables')
 }
 await seedIfEmpty()
+
+// ---------- accounts ----------
+const envAdminId = ADMIN_USERNAME.trim().toLowerCase()
+const cleanUser = (u) =>
+  u ? { username: u._id, name: u.name || u._id, role: u.role || 'staff', created_at: u.created_at || null } : null
+const publicUser = (u) => ({ username: u._id, name: u.name || u._id, role: u.role || 'staff' })
+
+// The owner account comes from env vars. Create it in the database on first start.
+async function ensureOwner() {
+  const existing = await usersCol.findOne({ _id: envAdminId })
+  if (!existing) {
+    await usersCol.insertOne({
+      _id: envAdminId,
+      name: 'Owner',
+      role: 'owner',
+      password_hash: hashPassword(ADMIN_PASSWORD),
+      token_ver: 1,
+      created_at: todayISO(),
+    })
+  }
+}
+await ensureOwner()
 
 // ---------- shared queries ----------
 async function loadBills() {
@@ -325,26 +348,131 @@ app.get('/api/health', (req, res) => {
   res.json({ ok: true, service: 'smart-udhar-api', db: 'mongodb', time: new Date().toISOString() })
 })
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   const username = String(req.body?.username || '').trim()
   const password = String(req.body?.password || '')
-  if (username !== ADMIN_USERNAME || !passwordMatches(password, ADMIN_PASSWORD)) {
+  const id = username.toLowerCase()
+  const user = await usersCol.findOne({ _id: id })
+  let ok = Boolean(user && verifyPassword(password, user.password_hash))
+  // The env password always works for the owner, so a forgotten password can be recovered.
+  if (!ok && id === envAdminId && passwordMatches(password, ADMIN_PASSWORD)) {
+    ok = true
+    if (user) await usersCol.updateOne({ _id: id }, { $set: { password_hash: hashPassword(password) } })
+  }
+  if (!ok) {
     return res.status(401).json({ error: 'Wrong username or password', error_hi: 'यूज़रनेम या पासवर्ड गलत है' })
   }
-  const token = createToken({ sub: username, role: 'owner' }, JWT_SECRET)
-  res.json({ token, username })
+  const account = user || (await usersCol.findOne({ _id: id }))
+  const token = createToken(
+    { sub: account._id, role: account.role || 'staff', name: account.name || account._id, ver: account.token_ver || 1 },
+    JWT_SECRET,
+  )
+  res.json({ token, username: account._id, name: account.name || account._id, role: account.role || 'staff' })
 })
 
-// Every other API route needs a valid token.
+// Every other API route needs a valid token and an existing account.
 const publicPaths = new Set(['/api/health', '/api/auth/login'])
-app.use('/api', (req, res, next) => {
+app.use('/api', async (req, res, next) => {
   if (publicPaths.has(req.path)) return next()
   const header = req.headers.authorization || ''
   const token = header.startsWith('Bearer ') ? header.slice(7) : ''
-  const user = verifyToken(token, JWT_SECRET)
-  if (!user) return res.status(401).json({ error: 'Please log in again', error_hi: 'फिर से लॉग इन करें' })
-  req.user = user
+  const payload = verifyToken(token, JWT_SECRET)
+  if (!payload) return res.status(401).json({ error: 'Please log in again', error_hi: 'फिर से लॉग इन करें' })
+  const account = await usersCol.findOne({ _id: payload.sub })
+  if (!account || (account.token_ver || 1) !== (payload.ver || 1)) {
+    return res.status(401).json({ error: 'Please log in again', error_hi: 'फिर से लॉग इन करें' })
+  }
+  req.user = { username: account._id, role: account.role || 'staff', name: account.name || account._id }
   next()
+})
+
+const ownerOnly = (req, res, next) => {
+  if (req.user?.role !== 'owner') {
+    return res.status(403).json({ error: 'Only the owner can do this', error_hi: 'यह काम सिर्फ दुकान के मालिक कर सकते हैं' })
+  }
+  next()
+}
+
+// --- staff logins (owner only) ---
+app.get('/api/users', ownerOnly, async (req, res) => {
+  const users = await usersCol.find().toArray()
+  users.sort((a, b) => {
+    if (a.role !== b.role) return a.role === 'owner' ? -1 : 1
+    return a._id.localeCompare(b._id)
+  })
+  res.json({ users: users.map(cleanUser) })
+})
+
+app.post('/api/users', ownerOnly, async (req, res) => {
+  const username = String(req.body?.username || '').trim().toLowerCase()
+  const name = String(req.body?.name || '').trim()
+  const password = String(req.body?.password || '')
+  if (!/^[a-z0-9._-]{3,20}$/.test(username)) {
+    return res.status(400).json({
+      error: 'Login name must be 3 to 20 letters or numbers, no spaces',
+      error_hi: 'लॉगिन नाम 3 से 20 अक्षर या अंक का हो, बीच में जगह नहीं',
+    })
+  }
+  if (password.length < 6) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters', error_hi: 'पासवर्ड कम से कम 6 अक्षर का हो' })
+  }
+  if (await usersCol.findOne({ _id: username })) {
+    return res.status(409).json({ error: 'This login name already exists', error_hi: 'यह लॉगिन नाम पहले से है' })
+  }
+  await usersCol.insertOne({
+    _id: username,
+    name: name || username,
+    role: 'staff',
+    password_hash: hashPassword(password),
+    token_ver: 1,
+    created_at: todayISO(),
+  })
+  res.status(201).json({ username })
+})
+
+// Change a password. The owner can reset any login. Others can change only their own.
+app.put('/api/users/:username/password', async (req, res) => {
+  const id = String(req.params.username || '').toLowerCase()
+  const target = await usersCol.findOne({ _id: id })
+  if (!target) return res.status(404).json({ error: 'Login not found', error_hi: 'यह लॉगिन नहीं मिला' })
+  const isOwner = req.user.role === 'owner'
+  const isSelf = req.user.username === id
+  if (!isOwner && !isSelf) {
+    return res.status(403).json({ error: 'You can change only your own password', error_hi: 'आप सिर्फ अपना पासवर्ड बदल सकते हैं' })
+  }
+  const password = String(req.body?.password || '')
+  if (password.length < 6) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters', error_hi: 'पासवर्ड कम से कम 6 अक्षर का हो' })
+  }
+  if (isSelf) {
+    const current = String(req.body?.current_password || '')
+    const dbOk = verifyPassword(current, target.password_hash)
+    const envOk = target._id === envAdminId && passwordMatches(current, ADMIN_PASSWORD)
+    if (!dbOk && !envOk) {
+      return res.status(400).json({ error: 'Current password is wrong', error_hi: 'पुराना पासवर्ड गलत है' })
+    }
+  }
+  const nextVer = (target.token_ver || 1) + 1
+  await usersCol.updateOne({ _id: id }, { $set: { password_hash: hashPassword(password), token_ver: nextVer } })
+  if (isSelf) {
+    const token = createToken(
+      { sub: target._id, role: target.role || 'staff', name: target.name || target._id, ver: nextVer },
+      JWT_SECRET,
+    )
+    return res.json({ ok: true, token })
+  }
+  res.json({ ok: true })
+})
+
+app.delete('/api/users/:username', ownerOnly, async (req, res) => {
+  const id = String(req.params.username || '').toLowerCase()
+  const target = await usersCol.findOne({ _id: id })
+  if (!target) return res.status(404).json({ error: 'Login not found', error_hi: 'यह लॉगिन नहीं मिला' })
+  if (target.role === 'owner') {
+    return res.status(400).json({ error: 'The owner login cannot be deleted', error_hi: 'मालिक का लॉगिन हटाया नहीं जा सकता' })
+  }
+  await usersCol.deleteOne({ _id: id })
+  res.json({ ok: true })
 })
 
 app.get('/api/overview', async (req, res) => {
