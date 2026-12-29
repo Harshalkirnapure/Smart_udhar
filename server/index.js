@@ -1,5 +1,5 @@
 import express from 'express'
-import { DatabaseSync } from 'node:sqlite'
+import { MongoClient } from 'mongodb'
 import path from 'node:path'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -8,14 +8,12 @@ import { createToken, verifyToken, passwordMatches } from './auth.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const root = path.join(__dirname, '..')
-const dataDir = path.join(root, 'data')
-fs.mkdirSync(dataDir, { recursive: true })
 
 // ---------- environment ----------
 const isProd = process.env.NODE_ENV === 'production'
 const PORT = Number(process.env.PORT || process.env.SMART_UDHAR_PORT) || 5175
-const DATABASE_URL = process.env.DATABASE_URL || ''
-const DB_PATH = process.env.DB_PATH || path.join(dataDir, 'smart-udhar.db')
+const MONGODB_URI = process.env.MONGODB_URI || ''
+const MONGODB_DB = process.env.MONGODB_DB || 'smart_udhar'
 const JWT_SECRET = process.env.JWT_SECRET || (isProd ? '' : 'dev-only-secret-change-me')
 const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'admin'
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || (isProd ? '' : 'admin123')
@@ -28,177 +26,42 @@ if (isProd && (!JWT_SECRET || !ADMIN_PASSWORD)) {
   console.error('Missing required env vars: set JWT_SECRET and ADMIN_PASSWORD in production.')
   process.exit(1)
 }
+if (!MONGODB_URI) {
+  console.error('Missing required env var: set MONGODB_URI (MongoDB Atlas connection string).')
+  process.exit(1)
+}
 if (!isProd && !process.env.ADMIN_PASSWORD) {
   console.warn('Dev login: username admin / password admin123 (set ADMIN_PASSWORD to change).')
 }
 
-// ---------- database adapter (Postgres on Render, SQLite locally) ----------
+// ---------- database (MongoDB Atlas) ----------
 const asId = (v) => (v == null ? undefined : Number(v))
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100
 
-// Convert "?" placeholders to "$1, $2, ..." for Postgres.
-function toPgSql(sql) {
-  let i = 0
-  return sql.replace(/\?/g, () => `$${++i}`)
+const client = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 15000 })
+await client.connect()
+const mdb = client.db(MONGODB_DB)
+const settingsCol = mdb.collection('settings')
+const customersCol = mdb.collection('customers')
+const billsCol = mdb.collection('bills')
+const paymentsCol = mdb.collection('payments')
+const remindersCol = mdb.collection('reminders')
+const countersCol = mdb.collection('counters')
+
+async function nextId(name, session) {
+  const r = await countersCol.findOneAndUpdate(
+    { _id: name },
+    { $inc: { seq: 1 } },
+    { upsert: true, returnDocument: 'after', ...(session ? { session } : {}) },
+  )
+  return Number(r.seq)
 }
 
-async function createDb() {
-  if (DATABASE_URL) {
-    const { default: pg } = await import('pg')
-    const useSsl = /render\.com|sslmode=require/i.test(DATABASE_URL)
-    const pool = new pg.Pool({
-      connectionString: DATABASE_URL,
-      ssl: useSsl ? { rejectUnauthorized: false } : undefined,
-    })
-    const client = await pool.connect()
-    client.release()
-
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS settings (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        business_name TEXT NOT NULL,
-        upi_id TEXT NOT NULL,
-        phone TEXT
-      );
-      CREATE TABLE IF NOT EXISTS customers (
-        id SERIAL PRIMARY KEY,
-        name TEXT NOT NULL,
-        phone TEXT NOT NULL,
-        credit_limit DOUBLE PRECISION NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS bills (
-        id SERIAL PRIMARY KEY,
-        customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-        bill_no TEXT NOT NULL,
-        amount DOUBLE PRECISION NOT NULL,
-        bill_date TEXT NOT NULL,
-        due_date TEXT NOT NULL,
-        note TEXT
-      );
-      CREATE TABLE IF NOT EXISTS payments (
-        id SERIAL PRIMARY KEY,
-        customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-        bill_id INTEGER REFERENCES bills(id) ON DELETE SET NULL,
-        amount DOUBLE PRECISION NOT NULL,
-        method TEXT NOT NULL DEFAULT 'UPI',
-        paid_at TEXT NOT NULL,
-        note TEXT
-      );
-      CREATE TABLE IF NOT EXISTS reminders (
-        id SERIAL PRIMARY KEY,
-        customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-        bill_id INTEGER,
-        kind TEXT NOT NULL,
-        sent_at TEXT NOT NULL
-      );
-    `)
-
-    const wrap = (q) => ({
-      all: async (sql, params = []) => (await q(toPgSql(sql), params)).rows,
-      get: async (sql, params = []) => (await q(toPgSql(sql), params)).rows[0],
-      run: async (sql, params = []) => {
-        const res = await q(toPgSql(sql), params)
-        return { id: asId(res.rows[0]?.id) }
-      },
-    })
-
-    return {
-      kind: 'postgres',
-      ...wrap((sql, params) => pool.query(sql, params)),
-      async tx(fn) {
-        const c = await pool.connect()
-        try {
-          await c.query('BEGIN')
-          const out = await fn(wrap((sql, params) => c.query(sql, params)))
-          await c.query('COMMIT')
-          return out
-        } catch (err) {
-          await c.query('ROLLBACK')
-          throw err
-        } finally {
-          c.release()
-        }
-      },
-    }
-  }
-
-  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true })
-  const sqlite = new DatabaseSync(DB_PATH)
-  sqlite.exec(`
-    PRAGMA foreign_keys = ON;
-    CREATE TABLE IF NOT EXISTS settings (
-      id INTEGER PRIMARY KEY CHECK (id = 1),
-      business_name TEXT NOT NULL,
-      upi_id TEXT NOT NULL,
-      phone TEXT
-    );
-    CREATE TABLE IF NOT EXISTS customers (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      phone TEXT NOT NULL,
-      credit_limit REAL NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS bills (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-      bill_no TEXT NOT NULL,
-      amount REAL NOT NULL,
-      bill_date TEXT NOT NULL,
-      due_date TEXT NOT NULL,
-      note TEXT
-    );
-    CREATE TABLE IF NOT EXISTS payments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-      bill_id INTEGER REFERENCES bills(id) ON DELETE SET NULL,
-      amount REAL NOT NULL,
-      method TEXT NOT NULL DEFAULT 'UPI',
-      paid_at TEXT NOT NULL,
-      note TEXT
-    );
-    CREATE TABLE IF NOT EXISTS reminders (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-      bill_id INTEGER,
-      kind TEXT NOT NULL,
-      sent_at TEXT NOT NULL
-    );
-  `)
-
-  return {
-    kind: 'sqlite',
-    path: DB_PATH,
-    async all(sql, params = []) {
-      return sqlite.prepare(sql).all(...params)
-    },
-    async get(sql, params = []) {
-      return sqlite.prepare(sql).get(...params)
-    },
-    async run(sql, params = []) {
-      const stmt = sqlite.prepare(sql)
-      if (/returning\b/i.test(sql)) {
-        const row = stmt.get(...params)
-        return { id: asId(row?.id) }
-      }
-      const r = stmt.run(...params)
-      return { id: asId(r.lastInsertRowid) }
-    },
-    async tx(fn) {
-      sqlite.exec('BEGIN')
-      try {
-        const out = await fn(this)
-        sqlite.exec('COMMIT')
-        return out
-      } catch (err) {
-        sqlite.exec('ROLLBACK')
-        throw err
-      }
-    },
-  }
+const clean = (doc) => {
+  if (!doc) return null
+  const { _id, ...rest } = doc
+  return { id: _id, ...rest }
 }
-
-const db = await createDb()
 
 // ---------- date helpers ----------
 function todayISO() {
@@ -217,39 +80,30 @@ function addDays(iso, n) {
 function diffDays(fromISO, toISO) {
   return Math.round((new Date(toISO + 'T00:00:00') - new Date(fromISO + 'T00:00:00')) / 86400000)
 }
-const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100
 
 // ---------- seed demo data ----------
 async function seedIfEmpty() {
-  const settingsCount = Number((await db.get('SELECT COUNT(*) AS n FROM settings')).n)
-  const customerCount = Number((await db.get('SELECT COUNT(*) AS n FROM customers')).n)
-
-  if (settingsCount === 0) {
-    await db.run('INSERT INTO settings (id, business_name, upi_id, phone) VALUES (1, ?, ?, ?)', [
-      'Shree Ganesh Traders',
-      'shreeganesh@upi',
-      '9876543210',
-    ])
+  if ((await settingsCol.countDocuments()) === 0) {
+    await settingsCol.updateOne(
+      { _id: 1 },
+      { $setOnInsert: { business_name: 'Shree Ganesh Traders', upi_id: 'shreeganesh@upi', phone: '9876543210' } },
+      { upsert: true },
+    )
   }
-  if (customerCount > 0) return
+  if ((await customersCol.countDocuments()) > 0) return
 
   const today = todayISO()
-  const addCustomer = (name, phone, limit) =>
-    db.run('INSERT INTO customers (name, phone, credit_limit, created_at) VALUES (?, ?, ?, ?) RETURNING id', [
-      name,
-      phone,
-      limit,
-      today,
-    ])
+  const addCustomer = async (name, phone, limit) =>
+    nextId('customers').then((id) =>
+      customersCol.insertOne({ _id: id, name, phone, credit_limit: limit, created_at: today }),
+    ).then((r) => r.insertedId)
   const addBill = (customerId, billNo, amount, billDate, dueDate, note) =>
-    db.run(
-      'INSERT INTO bills (customer_id, bill_no, amount, bill_date, due_date, note) VALUES (?, ?, ?, ?, ?, ?) RETURNING id',
-      [customerId, billNo, amount, billDate, dueDate, note],
-    )
+    nextId('bills').then((id) =>
+      billsCol.insertOne({ _id: id, customer_id: customerId, bill_no: billNo, amount, bill_date: billDate, due_date: dueDate, note }),
+    ).then((r) => r.insertedId)
   const addPayment = (customerId, billId, amount, method, paidAt, note) =>
-    db.run(
-      'INSERT INTO payments (customer_id, bill_id, amount, method, paid_at, note) VALUES (?, ?, ?, ?, ?, ?)',
-      [customerId, billId, amount, method, paidAt, note],
+    nextId('payments').then((id) =>
+      paymentsCol.insertOne({ _id: id, customer_id: customerId, bill_id: billId, amount, method, paid_at: paidAt, note }),
     )
 
   const customers = [
@@ -260,17 +114,16 @@ async function seedIfEmpty() {
   ]
   const ids = {}
   for (const c of customers) {
-    const r = await addCustomer(c.name, c.phone, c.limit)
-    ids[c.name] = r.id
+    ids[c.name] = await addCustomer(c.name, c.phone, c.limit)
   }
 
   // ABC Traders: 25 days overdue, partly paid
   let r = await addBill(ids['ABC Traders'], 'AT-208', 45000, addDays(today, -40), addDays(today, -25), 'Wires & switches')
-  await addPayment(ids['ABC Traders'], r.id, 10000, 'UPI', addDays(today, -5), 'Part payment')
+  await addPayment(ids['ABC Traders'], r, 10000, 'UPI', addDays(today, -5), 'Part payment')
 
   // Om Enterprises: paid on time
   r = await addBill(ids['Om Enterprises'], 'OE-511', 18000, addDays(today, -10), addDays(today, -4), 'MCB boxes')
-  await addPayment(ids['Om Enterprises'], r.id, 18000, 'Cash', addDays(today, -2), 'Full payment')
+  await addPayment(ids['Om Enterprises'], r, 18000, 'Cash', addDays(today, -2), 'Full payment')
 
   // Sharma Electricals: one due soon, one small overdue
   await addBill(ids['Sharma Electricals'], 'SE-1041', 32000, addDays(today, -18), addDays(today, 2), 'LED panels')
@@ -278,41 +131,72 @@ async function seedIfEmpty() {
 
   // Verma Hardware: old dues + one upcoming, partly paid
   r = await addBill(ids['Verma Hardware'], 'VH-77', 12000, addDays(today, -55), addDays(today, -45), 'Pipes & fittings')
-  await addPayment(ids['Verma Hardware'], r.id, 4000, 'UPI', addDays(today, -3), 'Part payment')
+  await addPayment(ids['Verma Hardware'], r, 4000, 'UPI', addDays(today, -3), 'Part payment')
   await addBill(ids['Verma Hardware'], 'VH-81', 22000, addDays(today, -22), addDays(today, -12), 'Pumps')
   await addBill(ids['Verma Hardware'], 'VH-85', 9000, addDays(today, -4), addDays(today, 6), 'Cables')
 }
 await seedIfEmpty()
 
 // ---------- shared queries ----------
-const BILL_ROWS_SQL = `
-  SELECT b.*, c.name AS customer_name, c.phone AS customer_phone, c.credit_limit AS customer_credit_limit,
-    COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.bill_id = b.id), 0) AS paid,
-    (SELECT MAX(r.sent_at) FROM reminders r WHERE r.bill_id = b.id) AS last_reminder
-  FROM bills b
-  JOIN customers c ON c.id = b.customer_id
-`
-
-function withBalance(bill) {
-  return { ...bill, paid: round2(bill.paid), balance: round2(bill.amount - bill.paid) }
+async function loadBills() {
+  const [bills, customers, payments, reminders] = await Promise.all([
+    billsCol.find().toArray(),
+    customersCol.find().toArray(),
+    paymentsCol.find().toArray(),
+    remindersCol.find().toArray(),
+  ])
+  const customerMap = new Map(customers.map((c) => [c._id, c]))
+  const paidByBill = new Map()
+  for (const p of payments) {
+    if (p.bill_id == null) continue
+    paidByBill.set(p.bill_id, (paidByBill.get(p.bill_id) || 0) + p.amount)
+  }
+  const lastReminderByBill = new Map()
+  for (const r of reminders) {
+    if (r.bill_id == null) continue
+    const prev = lastReminderByBill.get(r.bill_id)
+    if (!prev || r.sent_at > prev) lastReminderByBill.set(r.bill_id, r.sent_at)
+  }
+  const rows = bills.map((b) => {
+    const c = customerMap.get(b.customer_id)
+    const paid = round2(paidByBill.get(b._id) || 0)
+    return {
+      ...clean(b),
+      customer_name: c?.name,
+      customer_phone: c?.phone,
+      customer_credit_limit: c?.credit_limit,
+      paid,
+      balance: round2(b.amount - paid),
+      last_reminder: lastReminderByBill.get(b._id) || null,
+    }
+  })
+  return { rows, customers, payments, reminders }
 }
 
 async function buildOverview() {
   const today = todayISO()
-  const settings = (await db.get('SELECT * FROM settings WHERE id = 1')) || null
-  const customers = await db.all('SELECT * FROM customers ORDER BY LOWER(name)')
-  const bills = (await db.all(BILL_ROWS_SQL)).map(withBalance)
-  const payments = await db.all(
-    `SELECT p.*, c.name AS customer_name FROM payments p JOIN customers c ON c.id = p.customer_id
-     ORDER BY p.paid_at DESC, p.id DESC LIMIT 12`,
-  )
-  const reminders = await db.all(
-    `SELECT r.*, c.name AS customer_name FROM reminders r JOIN customers c ON c.id = r.customer_id
-     ORDER BY r.sent_at DESC, r.id DESC LIMIT 12`,
-  )
-  const lastReminderByCustomer = await db.all(
-    'SELECT customer_id, MAX(sent_at) AS last FROM reminders GROUP BY customer_id',
-  )
+  const settings = clean(await settingsCol.findOne({ _id: 1 })) || null
+  const { rows: bills, customers, payments, reminders } = await loadBills()
+
+  const sortedCustomers = customers.slice().sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+  const customerName = new Map(customers.map((c) => [c._id, c.name]))
+
+  const recentPayments = payments
+    .slice()
+    .sort((a, b) => b.paid_at.localeCompare(a.paid_at) || b._id - a._id)
+    .slice(0, 12)
+    .map((p) => ({ ...clean(p), customer_name: customerName.get(p.customer_id) }))
+  const recentReminders = reminders
+    .slice()
+    .sort((a, b) => b.sent_at.localeCompare(a.sent_at) || b._id - a._id)
+    .slice(0, 12)
+    .map((r) => ({ ...clean(r), customer_name: customerName.get(r.customer_id) }))
+
+  const lastReminderByCustomer = new Map()
+  for (const r of reminders) {
+    const prev = lastReminderByCustomer.get(r.customer_id)
+    if (!prev || r.sent_at > prev) lastReminderByCustomer.set(r.customer_id, r.sent_at)
+  }
 
   const ageing = [
     { key: 'notDue', label: 'Not due yet', amount: 0 },
@@ -351,22 +235,21 @@ async function buildOverview() {
       }
     }
   }
-  for (const p of await db.all('SELECT amount, paid_at FROM payments')) {
+  for (const p of payments) {
     if (p.paid_at >= monthStart) totals.collectedThisMonth += p.amount
   }
   for (const key of Object.keys(totals)) totals[key] = round2(totals[key])
   for (const bucket of ageing) bucket.amount = round2(bucket.amount)
 
-  const reminderMap = new Map(lastReminderByCustomer.map((r) => [Number(r.customer_id), r.last]))
-  const customerRows = customers.map((c) => {
-    const myBills = bills.filter((b) => b.customer_id === c.id && b.balance > 0.005)
+  const customerRows = sortedCustomers.map((c) => {
+    const myBills = bills.filter((b) => b.customer_id === c._id && b.balance > 0.005)
     const overdueBills = myBills.filter((b) => b.due_date < today)
     const outstanding = round2(myBills.reduce((s, b) => s + b.balance, 0))
     const overdue = round2(overdueBills.reduce((s, b) => s + b.balance, 0))
     const maxOverdueDays = overdueBills.reduce((m, b) => Math.max(m, diffDays(b.due_date, today)), 0)
     if (overdue > 0) totals.overdueCustomers += 1
     return {
-      id: c.id,
+      id: c._id,
       name: c.name,
       phone: c.phone,
       credit_limit: c.credit_limit,
@@ -385,31 +268,30 @@ async function buildOverview() {
           balance: b.balance,
         }))
         .sort((a, b) => a.due_date.localeCompare(b.due_date)),
-      lastReminderAt: reminderMap.get(Number(c.id)) || null,
+      lastReminderAt: lastReminderByCustomer.get(c._id) || null,
     }
   })
   totals.overdueCustomers = Math.round(totals.overdueCustomers)
 
-  return { today, settings, totals, ageing, customers: customerRows, recentPayments: payments, recentReminders: reminders }
+  return { today, settings, totals, ageing, customers: customerRows, recentPayments, recentReminders }
 }
 
 async function getCustomerData(id) {
-  const customer = await db.get('SELECT * FROM customers WHERE id = ?', [Number(id)])
+  const customer = clean(await customersCol.findOne({ _id: Number(id) }))
   if (!customer) return null
   const today = todayISO()
-  const bills = (await db.all(BILL_ROWS_SQL))
+  const { rows, customers } = await loadBills()
+  const bills = rows
     .filter((b) => b.customer_id === customer.id)
-    .map(withBalance)
     .sort((a, b) => b.due_date.localeCompare(a.due_date))
-  const payments = await db.all(
-    `SELECT p.*, b.bill_no FROM payments p LEFT JOIN bills b ON b.id = p.bill_id
-     WHERE p.customer_id = ? ORDER BY p.paid_at DESC, p.id DESC`,
-    [customer.id],
-  )
-  const reminders = await db.all(
-    'SELECT * FROM reminders WHERE customer_id = ? ORDER BY sent_at DESC, id DESC LIMIT 10',
-    [customer.id],
-  )
+  const billNo = new Map(customers.length ? rows.map((b) => [b.id, b.bill_no]) : [])
+  const payments = (await paymentsCol.find({ customer_id: customer.id }).toArray())
+    .map((p) => ({ ...clean(p), bill_no: p.bill_id == null ? null : billNo.get(p.bill_id) || null }))
+    .sort((a, b) => b.paid_at.localeCompare(a.paid_at) || b.id - a.id)
+  const reminders = (await remindersCol.find({ customer_id: customer.id }).toArray())
+    .map(clean)
+    .sort((a, b) => b.sent_at.localeCompare(a.sent_at) || b.id - a.id)
+    .slice(0, 10)
   const openBills = bills.filter((b) => b.balance > 0.005)
   const outstanding = round2(openBills.reduce((s, b) => s + b.balance, 0))
   const overdue = round2(openBills.filter((b) => b.due_date < today).reduce((s, b) => s + b.balance, 0))
@@ -440,7 +322,7 @@ app.use((req, res, next) => {
 })
 
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, service: 'smart-udhar-api', db: db.kind, time: new Date().toISOString() })
+  res.json({ ok: true, service: 'smart-udhar-api', db: 'mongodb', time: new Date().toISOString() })
 })
 
 app.post('/api/auth/login', (req, res) => {
@@ -479,11 +361,9 @@ app.post('/api/customers', async (req, res) => {
   }
   const cleanPhone = phone.replace(/\D/g, '').slice(-10)
   if (creditLimit < 0) return res.status(400).json({ error: 'Credit limit cannot be negative', error_hi: 'उधार सीमा माइनस नहीं हो सकती' })
-  const r = await db.run(
-    'INSERT INTO customers (name, phone, credit_limit, created_at) VALUES (?, ?, ?, ?) RETURNING id',
-    [name, cleanPhone, creditLimit, todayISO()],
-  )
-  res.status(201).json({ id: r.id })
+  const id = await nextId('customers')
+  await customersCol.insertOne({ _id: id, name, phone: cleanPhone, credit_limit: creditLimit, created_at: todayISO() })
+  res.status(201).json({ id })
 })
 
 app.get('/api/customers/:id', async (req, res) => {
@@ -496,7 +376,7 @@ app.get('/api/customers/:id/statement.pdf', async (req, res) => {
   try {
     const data = await getCustomerData(req.params.id)
     if (!data) return res.status(404).json({ error: 'Party not found', error_hi: 'पार्टी नहीं मिली' })
-    const settings = (await db.get('SELECT * FROM settings WHERE id = 1')) || {
+    const settings = clean(await settingsCol.findOne({ _id: 1 })) || {
       business_name: 'Smart Udhar',
       upi_id: '',
       phone: null,
@@ -515,7 +395,7 @@ app.get('/api/customers/:id/statement.pdf', async (req, res) => {
 })
 
 app.post('/api/customers/:id/bills', async (req, res) => {
-  const customer = await db.get('SELECT * FROM customers WHERE id = ?', [Number(req.params.id)])
+  const customer = await customersCol.findOne({ _id: Number(req.params.id) })
   if (!customer) return res.status(404).json({ error: 'Party not found', error_hi: 'पार्टी नहीं मिली' })
   const billNo = String(req.body.bill_no || '').trim()
   const amount = round2(req.body.amount)
@@ -528,17 +408,23 @@ app.post('/api/customers/:id/bills', async (req, res) => {
     return res.status(400).json({ error: 'Bill date and due date are required', error_hi: 'बिल की तारीख और देने की तारीख डालें' })
   }
   if (dueDate < billDate) return res.status(400).json({ error: 'Due date cannot be before bill date', error_hi: 'देने की तारीख बिल की तारीख से पहले नहीं हो सकती' })
-  const dup = await db.get('SELECT id FROM bills WHERE customer_id = ? AND bill_no = ?', [customer.id, billNo])
+  const dup = await billsCol.findOne({ customer_id: customer._id, bill_no: billNo })
   if (dup) return res.status(409).json({ error: `Bill ${billNo} already exists for this party`, error_hi: `इस पार्टी का बिल ${billNo} पहले से है` })
-  const r = await db.run(
-    'INSERT INTO bills (customer_id, bill_no, amount, bill_date, due_date, note) VALUES (?, ?, ?, ?, ?, ?) RETURNING id',
-    [customer.id, billNo, amount, billDate, dueDate, note || null],
-  )
-  res.status(201).json({ id: r.id })
+  const id = await nextId('bills')
+  await billsCol.insertOne({
+    _id: id,
+    customer_id: customer._id,
+    bill_no: billNo,
+    amount,
+    bill_date: billDate,
+    due_date: dueDate,
+    note: note || null,
+  })
+  res.status(201).json({ id })
 })
 
 app.post('/api/customers/:id/payments', async (req, res) => {
-  const customer = await db.get('SELECT * FROM customers WHERE id = ?', [Number(req.params.id)])
+  const customer = await customersCol.findOne({ _id: Number(req.params.id) })
   if (!customer) return res.status(404).json({ error: 'Party not found', error_hi: 'पार्टी नहीं मिली' })
   const amount = round2(req.body.amount)
   const method = ['UPI', 'Cash', 'Bank', 'Cheque'].includes(req.body.method) ? req.body.method : 'UPI'
@@ -546,10 +432,9 @@ app.post('/api/customers/:id/payments', async (req, res) => {
   const note = String(req.body.note || '').trim()
   if (!(amount > 0)) return res.status(400).json({ error: 'Payment amount must be more than 0', error_hi: 'पैसे 0 से ज़्यादा लिखें' })
 
-  const openBills = (await db.all(BILL_ROWS_SQL))
-    .filter((b) => b.customer_id === customer.id)
-    .map(withBalance)
-    .filter((b) => b.balance > 0.005)
+  const { rows } = await loadBills()
+  const openBills = rows
+    .filter((b) => b.customer_id === customer._id && b.balance > 0.005)
     .sort((a, b) => a.due_date.localeCompare(b.due_date) || a.id - b.id)
 
   const targetBillId = req.body.bill_id ? Number(req.body.bill_id) : null
@@ -565,45 +450,63 @@ app.post('/api/customers/:id/payments', async (req, res) => {
     })
   }
 
-  const allocations = await db.tx(async (tx) => {
-    let left = amount
-    const list = []
-    for (const bill of targets) {
-      if (left <= 0.005) break
-      const take = round2(Math.min(left, bill.balance))
-      await tx.run(
-        'INSERT INTO payments (customer_id, bill_id, amount, method, paid_at, note) VALUES (?, ?, ?, ?, ?, ?)',
-        [customer.id, bill.id, take, method, paidAt, note || null],
-      )
-      list.push({ bill_id: bill.id, bill_no: bill.bill_no, amount: take })
-      left = round2(left - take)
-    }
-    return list
-  })
+  let allocations = []
+  const session = client.startSession()
+  try {
+    await session.withTransaction(async () => {
+      allocations = []
+      let left = amount
+      for (const bill of targets) {
+        if (left <= 0.005) break
+        const take = round2(Math.min(left, bill.balance))
+        const id = await nextId('payments', session)
+        await paymentsCol.insertOne(
+          {
+            _id: id,
+            customer_id: customer._id,
+            bill_id: bill.id,
+            amount: take,
+            method,
+            paid_at: paidAt,
+            note: note || null,
+          },
+          { session },
+        )
+        allocations.push({ bill_id: bill.id, bill_no: bill.bill_no, amount: take })
+        left = round2(left - take)
+      }
+    })
+  } finally {
+    await session.endSession()
+  }
   res.status(201).json({ allocations })
 })
 
 app.post('/api/bills/:id/reminder', async (req, res) => {
-  const bill = await db.get('SELECT * FROM bills WHERE id = ?', [Number(req.params.id)])
+  const bill = await billsCol.findOne({ _id: Number(req.params.id) })
   if (!bill) return res.status(404).json({ error: 'Bill not found', error_hi: 'बिल नहीं मिला' })
-  await db.run('INSERT INTO reminders (customer_id, bill_id, kind, sent_at) VALUES (?, ?, ?, ?)', [
-    bill.customer_id,
-    bill.id,
-    'bill',
-    new Date().toISOString(),
-  ])
+  const id = await nextId('reminders')
+  await remindersCol.insertOne({
+    _id: id,
+    customer_id: bill.customer_id,
+    bill_id: bill._id,
+    kind: 'bill',
+    sent_at: new Date().toISOString(),
+  })
   res.status(201).json({ ok: true })
 })
 
 app.post('/api/customers/:id/reminder', async (req, res) => {
-  const customer = await db.get('SELECT * FROM customers WHERE id = ?', [Number(req.params.id)])
+  const customer = await customersCol.findOne({ _id: Number(req.params.id) })
   if (!customer) return res.status(404).json({ error: 'Party not found', error_hi: 'पार्टी नहीं मिली' })
-  await db.run('INSERT INTO reminders (customer_id, bill_id, kind, sent_at) VALUES (?, ?, ?, ?)', [
-    customer.id,
-    null,
-    'statement',
-    new Date().toISOString(),
-  ])
+  const id = await nextId('reminders')
+  await remindersCol.insertOne({
+    _id: id,
+    customer_id: customer._id,
+    bill_id: null,
+    kind: 'statement',
+    sent_at: new Date().toISOString(),
+  })
   res.status(201).json({ ok: true })
 })
 
@@ -613,10 +516,10 @@ app.put('/api/settings', async (req, res) => {
   const phone = String(req.body.phone || '').trim()
   if (!businessName) return res.status(400).json({ error: 'Business name is required', error_hi: 'दुकान का नाम लिखें' })
   if (!upiId) return res.status(400).json({ error: 'UPI ID is required for payment links', error_hi: 'UPI ID डालें, तभी भुगतान लिंक बनेगा' })
-  await db.run(
-    `INSERT INTO settings (id, business_name, upi_id, phone) VALUES (1, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET business_name = excluded.business_name, upi_id = excluded.upi_id, phone = excluded.phone`,
-    [businessName, upiId, phone || null],
+  await settingsCol.updateOne(
+    { _id: 1 },
+    { $set: { business_name: businessName, upi_id: upiId, phone: phone || null } },
+    { upsert: true },
   )
   res.json({ ok: true })
 })
@@ -635,7 +538,15 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Server error', error_hi: 'सर्वर में गड़बड़ी हुई' })
 })
 
-app.listen(PORT, '0.0.0.0', () => {
+const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Smart Udhar server running on port ${PORT}`)
-  console.log(db.kind === 'postgres' ? 'Database: Postgres' : `SQLite database: ${db.path}`)
+  console.log(`Database: MongoDB (${MONGODB_DB})`)
 })
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, async () => {
+    server.close()
+    await client.close()
+    process.exit(0)
+  })
+}
