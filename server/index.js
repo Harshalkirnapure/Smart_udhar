@@ -14,6 +14,7 @@ fs.mkdirSync(dataDir, { recursive: true })
 // ---------- environment ----------
 const isProd = process.env.NODE_ENV === 'production'
 const PORT = Number(process.env.PORT || process.env.SMART_UDHAR_PORT) || 5175
+const DATABASE_URL = process.env.DATABASE_URL || ''
 const DB_PATH = process.env.DB_PATH || path.join(dataDir, 'smart-udhar.db')
 const JWT_SECRET = process.env.JWT_SECRET || (isProd ? '' : 'dev-only-secret-change-me')
 const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'admin'
@@ -31,49 +32,173 @@ if (!isProd && !process.env.ADMIN_PASSWORD) {
   console.warn('Dev login: username admin / password admin123 (set ADMIN_PASSWORD to change).')
 }
 
-fs.mkdirSync(path.dirname(DB_PATH), { recursive: true })
-const db = new DatabaseSync(DB_PATH)
-db.exec(`
-  PRAGMA foreign_keys = ON;
-  CREATE TABLE IF NOT EXISTS settings (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    business_name TEXT NOT NULL,
-    upi_id TEXT NOT NULL,
-    phone TEXT
-  );
-  CREATE TABLE IF NOT EXISTS customers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    phone TEXT NOT NULL,
-    credit_limit REAL NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS bills (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-    bill_no TEXT NOT NULL,
-    amount REAL NOT NULL,
-    bill_date TEXT NOT NULL,
-    due_date TEXT NOT NULL,
-    note TEXT
-  );
-  CREATE TABLE IF NOT EXISTS payments (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-    bill_id INTEGER REFERENCES bills(id) ON DELETE SET NULL,
-    amount REAL NOT NULL,
-    method TEXT NOT NULL DEFAULT 'UPI',
-    paid_at TEXT NOT NULL,
-    note TEXT
-  );
-  CREATE TABLE IF NOT EXISTS reminders (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-    bill_id INTEGER,
-    kind TEXT NOT NULL,
-    sent_at TEXT NOT NULL
-  );
-`)
+// ---------- database adapter (Postgres on Render, SQLite locally) ----------
+const asId = (v) => (v == null ? undefined : Number(v))
+
+// Convert "?" placeholders to "$1, $2, ..." for Postgres.
+function toPgSql(sql) {
+  let i = 0
+  return sql.replace(/\?/g, () => `$${++i}`)
+}
+
+async function createDb() {
+  if (DATABASE_URL) {
+    const { default: pg } = await import('pg')
+    const useSsl = /render\.com|sslmode=require/i.test(DATABASE_URL)
+    const pool = new pg.Pool({
+      connectionString: DATABASE_URL,
+      ssl: useSsl ? { rejectUnauthorized: false } : undefined,
+    })
+    const client = await pool.connect()
+    client.release()
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        business_name TEXT NOT NULL,
+        upi_id TEXT NOT NULL,
+        phone TEXT
+      );
+      CREATE TABLE IF NOT EXISTS customers (
+        id SERIAL PRIMARY KEY,
+        name TEXT NOT NULL,
+        phone TEXT NOT NULL,
+        credit_limit DOUBLE PRECISION NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS bills (
+        id SERIAL PRIMARY KEY,
+        customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+        bill_no TEXT NOT NULL,
+        amount DOUBLE PRECISION NOT NULL,
+        bill_date TEXT NOT NULL,
+        due_date TEXT NOT NULL,
+        note TEXT
+      );
+      CREATE TABLE IF NOT EXISTS payments (
+        id SERIAL PRIMARY KEY,
+        customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+        bill_id INTEGER REFERENCES bills(id) ON DELETE SET NULL,
+        amount DOUBLE PRECISION NOT NULL,
+        method TEXT NOT NULL DEFAULT 'UPI',
+        paid_at TEXT NOT NULL,
+        note TEXT
+      );
+      CREATE TABLE IF NOT EXISTS reminders (
+        id SERIAL PRIMARY KEY,
+        customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+        bill_id INTEGER,
+        kind TEXT NOT NULL,
+        sent_at TEXT NOT NULL
+      );
+    `)
+
+    const wrap = (q) => ({
+      all: async (sql, params = []) => (await q(toPgSql(sql), params)).rows,
+      get: async (sql, params = []) => (await q(toPgSql(sql), params)).rows[0],
+      run: async (sql, params = []) => {
+        const res = await q(toPgSql(sql), params)
+        return { id: asId(res.rows[0]?.id) }
+      },
+    })
+
+    return {
+      kind: 'postgres',
+      ...wrap((sql, params) => pool.query(sql, params)),
+      async tx(fn) {
+        const c = await pool.connect()
+        try {
+          await c.query('BEGIN')
+          const out = await fn(wrap((sql, params) => c.query(sql, params)))
+          await c.query('COMMIT')
+          return out
+        } catch (err) {
+          await c.query('ROLLBACK')
+          throw err
+        } finally {
+          c.release()
+        }
+      },
+    }
+  }
+
+  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true })
+  const sqlite = new DatabaseSync(DB_PATH)
+  sqlite.exec(`
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE IF NOT EXISTS settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      business_name TEXT NOT NULL,
+      upi_id TEXT NOT NULL,
+      phone TEXT
+    );
+    CREATE TABLE IF NOT EXISTS customers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      phone TEXT NOT NULL,
+      credit_limit REAL NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS bills (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+      bill_no TEXT NOT NULL,
+      amount REAL NOT NULL,
+      bill_date TEXT NOT NULL,
+      due_date TEXT NOT NULL,
+      note TEXT
+    );
+    CREATE TABLE IF NOT EXISTS payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+      bill_id INTEGER REFERENCES bills(id) ON DELETE SET NULL,
+      amount REAL NOT NULL,
+      method TEXT NOT NULL DEFAULT 'UPI',
+      paid_at TEXT NOT NULL,
+      note TEXT
+    );
+    CREATE TABLE IF NOT EXISTS reminders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+      bill_id INTEGER,
+      kind TEXT NOT NULL,
+      sent_at TEXT NOT NULL
+    );
+  `)
+
+  return {
+    kind: 'sqlite',
+    path: DB_PATH,
+    async all(sql, params = []) {
+      return sqlite.prepare(sql).all(...params)
+    },
+    async get(sql, params = []) {
+      return sqlite.prepare(sql).get(...params)
+    },
+    async run(sql, params = []) {
+      const stmt = sqlite.prepare(sql)
+      if (/returning\b/i.test(sql)) {
+        const row = stmt.get(...params)
+        return { id: asId(row?.id) }
+      }
+      const r = stmt.run(...params)
+      return { id: asId(r.lastInsertRowid) }
+    },
+    async tx(fn) {
+      sqlite.exec('BEGIN')
+      try {
+        const out = await fn(this)
+        sqlite.exec('COMMIT')
+        return out
+      } catch (err) {
+        sqlite.exec('ROLLBACK')
+        throw err
+      }
+    },
+  }
+}
+
+const db = await createDb()
 
 // ---------- date helpers ----------
 function todayISO() {
@@ -95,26 +220,37 @@ function diffDays(fromISO, toISO) {
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100
 
 // ---------- seed demo data ----------
-function seedIfEmpty() {
-  const settingsCount = db.prepare('SELECT COUNT(*) AS n FROM settings').get().n
-  const customerCount = db.prepare('SELECT COUNT(*) AS n FROM customers').get().n
+async function seedIfEmpty() {
+  const settingsCount = Number((await db.get('SELECT COUNT(*) AS n FROM settings')).n)
+  const customerCount = Number((await db.get('SELECT COUNT(*) AS n FROM customers')).n)
+
   if (settingsCount === 0) {
-    db.prepare('INSERT INTO settings (id, business_name, upi_id, phone) VALUES (1, ?, ?, ?)').run(
+    await db.run('INSERT INTO settings (id, business_name, upi_id, phone) VALUES (1, ?, ?, ?)', [
       'Shree Ganesh Traders',
       'shreeganesh@upi',
       '9876543210',
-    )
+    ])
   }
   if (customerCount > 0) return
 
   const today = todayISO()
-  const addCustomer = db.prepare('INSERT INTO customers (name, phone, credit_limit, created_at) VALUES (?, ?, ?, ?)')
-  const addBill = db.prepare(
-    'INSERT INTO bills (customer_id, bill_no, amount, bill_date, due_date, note) VALUES (?, ?, ?, ?, ?, ?)',
-  )
-  const addPayment = db.prepare(
-    'INSERT INTO payments (customer_id, bill_id, amount, method, paid_at, note) VALUES (?, ?, ?, ?, ?, ?)',
-  )
+  const addCustomer = (name, phone, limit) =>
+    db.run('INSERT INTO customers (name, phone, credit_limit, created_at) VALUES (?, ?, ?, ?) RETURNING id', [
+      name,
+      phone,
+      limit,
+      today,
+    ])
+  const addBill = (customerId, billNo, amount, billDate, dueDate, note) =>
+    db.run(
+      'INSERT INTO bills (customer_id, bill_no, amount, bill_date, due_date, note) VALUES (?, ?, ?, ?, ?, ?) RETURNING id',
+      [customerId, billNo, amount, billDate, dueDate, note],
+    )
+  const addPayment = (customerId, billId, amount, method, paidAt, note) =>
+    db.run(
+      'INSERT INTO payments (customer_id, bill_id, amount, method, paid_at, note) VALUES (?, ?, ?, ?, ?, ?)',
+      [customerId, billId, amount, method, paidAt, note],
+    )
 
   const customers = [
     { name: 'ABC Traders', phone: '9812345678', limit: 60000 },
@@ -124,63 +260,59 @@ function seedIfEmpty() {
   ]
   const ids = {}
   for (const c of customers) {
-    const r = addCustomer.run(c.name, c.phone, c.limit, today)
-    ids[c.name] = Number(r.lastInsertRowid)
+    const r = await addCustomer(c.name, c.phone, c.limit)
+    ids[c.name] = r.id
   }
 
   // ABC Traders: 25 days overdue, partly paid
-  let r = addBill.run(ids['ABC Traders'], 'AT-208', 45000, addDays(today, -40), addDays(today, -25), 'Wires & switches')
-  addPayment.run(ids['ABC Traders'], Number(r.lastInsertRowid), 10000, 'UPI', addDays(today, -5), 'Part payment')
+  let r = await addBill(ids['ABC Traders'], 'AT-208', 45000, addDays(today, -40), addDays(today, -25), 'Wires & switches')
+  await addPayment(ids['ABC Traders'], r.id, 10000, 'UPI', addDays(today, -5), 'Part payment')
 
   // Om Enterprises: paid on time
-  r = addBill.run(ids['Om Enterprises'], 'OE-511', 18000, addDays(today, -10), addDays(today, -4), 'MCB boxes')
-  addPayment.run(ids['Om Enterprises'], Number(r.lastInsertRowid), 18000, 'Cash', addDays(today, -2), 'Full payment')
+  r = await addBill(ids['Om Enterprises'], 'OE-511', 18000, addDays(today, -10), addDays(today, -4), 'MCB boxes')
+  await addPayment(ids['Om Enterprises'], r.id, 18000, 'Cash', addDays(today, -2), 'Full payment')
 
   // Sharma Electricals: one due soon, one small overdue
-  addBill.run(ids['Sharma Electricals'], 'SE-1041', 32000, addDays(today, -18), addDays(today, 2), 'LED panels')
-  addBill.run(ids['Sharma Electricals'], 'SE-1038', 14000, addDays(today, -35), addDays(today, -5), 'Fans')
+  await addBill(ids['Sharma Electricals'], 'SE-1041', 32000, addDays(today, -18), addDays(today, 2), 'LED panels')
+  await addBill(ids['Sharma Electricals'], 'SE-1038', 14000, addDays(today, -35), addDays(today, -5), 'Fans')
 
   // Verma Hardware: old dues + one upcoming, partly paid
-  r = addBill.run(ids['Verma Hardware'], 'VH-77', 12000, addDays(today, -55), addDays(today, -45), 'Pipes & fittings')
-  addPayment.run(ids['Verma Hardware'], Number(r.lastInsertRowid), 4000, 'UPI', addDays(today, -3), 'Part payment')
-  addBill.run(ids['Verma Hardware'], 'VH-81', 22000, addDays(today, -22), addDays(today, -12), 'Pumps')
-  addBill.run(ids['Verma Hardware'], 'VH-85', 9000, addDays(today, -4), addDays(today, 6), 'Cables')
+  r = await addBill(ids['Verma Hardware'], 'VH-77', 12000, addDays(today, -55), addDays(today, -45), 'Pipes & fittings')
+  await addPayment(ids['Verma Hardware'], r.id, 4000, 'UPI', addDays(today, -3), 'Part payment')
+  await addBill(ids['Verma Hardware'], 'VH-81', 22000, addDays(today, -22), addDays(today, -12), 'Pumps')
+  await addBill(ids['Verma Hardware'], 'VH-85', 9000, addDays(today, -4), addDays(today, 6), 'Cables')
 }
-seedIfEmpty()
+await seedIfEmpty()
 
 // ---------- shared queries ----------
-const billRowsStmt = db.prepare(`
+const BILL_ROWS_SQL = `
   SELECT b.*, c.name AS customer_name, c.phone AS customer_phone, c.credit_limit AS customer_credit_limit,
     COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.bill_id = b.id), 0) AS paid,
     (SELECT MAX(r.sent_at) FROM reminders r WHERE r.bill_id = b.id) AS last_reminder
   FROM bills b
   JOIN customers c ON c.id = b.customer_id
-`)
+`
 
 function withBalance(bill) {
   return { ...bill, paid: round2(bill.paid), balance: round2(bill.amount - bill.paid) }
 }
 
-function buildOverview() {
+async function buildOverview() {
   const today = todayISO()
-  const settings = db.prepare('SELECT * FROM settings WHERE id = 1').get() || null
-  const customers = db.prepare('SELECT * FROM customers ORDER BY name COLLATE NOCASE').all()
-  const bills = billRowsStmt.all().map(withBalance)
-  const payments = db
-    .prepare(
-      `SELECT p.*, c.name AS customer_name FROM payments p JOIN customers c ON c.id = p.customer_id
-       ORDER BY p.paid_at DESC, p.id DESC LIMIT 12`,
-    )
-    .all()
-  const reminders = db
-    .prepare(
-      `SELECT r.*, c.name AS customer_name FROM reminders r JOIN customers c ON c.id = r.customer_id
-       ORDER BY r.sent_at DESC, r.id DESC LIMIT 12`,
-    )
-    .all()
-  const lastReminderByCustomer = db
-    .prepare('SELECT customer_id, MAX(sent_at) AS last FROM reminders GROUP BY customer_id')
-    .all()
+  const settings = (await db.get('SELECT * FROM settings WHERE id = 1')) || null
+  const customers = await db.all('SELECT * FROM customers ORDER BY LOWER(name)')
+  const bills = (await db.all(BILL_ROWS_SQL)).map(withBalance)
+  const payments = await db.all(
+    `SELECT p.*, c.name AS customer_name FROM payments p JOIN customers c ON c.id = p.customer_id
+     ORDER BY p.paid_at DESC, p.id DESC LIMIT 12`,
+  )
+  const reminders = await db.all(
+    `SELECT r.*, c.name AS customer_name FROM reminders r JOIN customers c ON c.id = r.customer_id
+     ORDER BY r.sent_at DESC, r.id DESC LIMIT 12`,
+  )
+  const lastReminderByCustomer = await db.all(
+    'SELECT customer_id, MAX(sent_at) AS last FROM reminders GROUP BY customer_id',
+  )
 
   const ageing = [
     { key: 'notDue', label: 'Not due yet', amount: 0 },
@@ -219,13 +351,13 @@ function buildOverview() {
       }
     }
   }
-  for (const p of db.prepare('SELECT amount, paid_at FROM payments').all()) {
+  for (const p of await db.all('SELECT amount, paid_at FROM payments')) {
     if (p.paid_at >= monthStart) totals.collectedThisMonth += p.amount
   }
   for (const key of Object.keys(totals)) totals[key] = round2(totals[key])
   for (const bucket of ageing) bucket.amount = round2(bucket.amount)
 
-  const reminderMap = new Map(lastReminderByCustomer.map((r) => [r.customer_id, r.last]))
+  const reminderMap = new Map(lastReminderByCustomer.map((r) => [Number(r.customer_id), r.last]))
   const customerRows = customers.map((c) => {
     const myBills = bills.filter((b) => b.customer_id === c.id && b.balance > 0.005)
     const overdueBills = myBills.filter((b) => b.due_date < today)
@@ -253,12 +385,35 @@ function buildOverview() {
           balance: b.balance,
         }))
         .sort((a, b) => a.due_date.localeCompare(b.due_date)),
-      lastReminderAt: reminderMap.get(c.id) || null,
+      lastReminderAt: reminderMap.get(Number(c.id)) || null,
     }
   })
   totals.overdueCustomers = Math.round(totals.overdueCustomers)
 
   return { today, settings, totals, ageing, customers: customerRows, recentPayments: payments, recentReminders: reminders }
+}
+
+async function getCustomerData(id) {
+  const customer = await db.get('SELECT * FROM customers WHERE id = ?', [Number(id)])
+  if (!customer) return null
+  const today = todayISO()
+  const bills = (await db.all(BILL_ROWS_SQL))
+    .filter((b) => b.customer_id === customer.id)
+    .map(withBalance)
+    .sort((a, b) => b.due_date.localeCompare(a.due_date))
+  const payments = await db.all(
+    `SELECT p.*, b.bill_no FROM payments p LEFT JOIN bills b ON b.id = p.bill_id
+     WHERE p.customer_id = ? ORDER BY p.paid_at DESC, p.id DESC`,
+    [customer.id],
+  )
+  const reminders = await db.all(
+    'SELECT * FROM reminders WHERE customer_id = ? ORDER BY sent_at DESC, id DESC LIMIT 10',
+    [customer.id],
+  )
+  const openBills = bills.filter((b) => b.balance > 0.005)
+  const outstanding = round2(openBills.reduce((s, b) => s + b.balance, 0))
+  const overdue = round2(openBills.filter((b) => b.due_date < today).reduce((s, b) => s + b.balance, 0))
+  return { today, customer, bills, payments, reminders, outstanding, overdue }
 }
 
 // ---------- API ----------
@@ -285,7 +440,7 @@ app.use((req, res, next) => {
 })
 
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, service: 'smart-udhar-api', time: new Date().toISOString() })
+  res.json({ ok: true, service: 'smart-udhar-api', db: db.kind, time: new Date().toISOString() })
 })
 
 app.post('/api/auth/login', (req, res) => {
@@ -310,11 +465,11 @@ app.use('/api', (req, res, next) => {
   next()
 })
 
-app.get('/api/overview', (req, res) => {
-  res.json(buildOverview())
+app.get('/api/overview', async (req, res) => {
+  res.json(await buildOverview())
 })
 
-app.post('/api/customers', (req, res) => {
+app.post('/api/customers', async (req, res) => {
   const name = String(req.body.name || '').trim()
   const phone = String(req.body.phone || '').trim()
   const creditLimit = round2(req.body.credit_limit)
@@ -324,47 +479,24 @@ app.post('/api/customers', (req, res) => {
   }
   const cleanPhone = phone.replace(/\D/g, '').slice(-10)
   if (creditLimit < 0) return res.status(400).json({ error: 'Credit limit cannot be negative', error_hi: 'उधार सीमा माइनस नहीं हो सकती' })
-  const r = db
-    .prepare('INSERT INTO customers (name, phone, credit_limit, created_at) VALUES (?, ?, ?, ?)')
-    .run(name, cleanPhone, creditLimit, todayISO())
-  res.status(201).json({ id: Number(r.lastInsertRowid) })
+  const r = await db.run(
+    'INSERT INTO customers (name, phone, credit_limit, created_at) VALUES (?, ?, ?, ?) RETURNING id',
+    [name, cleanPhone, creditLimit, todayISO()],
+  )
+  res.status(201).json({ id: r.id })
 })
 
-function getCustomerData(id) {
-  const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(id)
-  if (!customer) return null
-  const today = todayISO()
-  const bills = billRowsStmt
-    .all()
-    .filter((b) => b.customer_id === customer.id)
-    .map(withBalance)
-    .sort((a, b) => b.due_date.localeCompare(a.due_date))
-  const payments = db
-    .prepare(
-      `SELECT p.*, b.bill_no FROM payments p LEFT JOIN bills b ON b.id = p.bill_id
-       WHERE p.customer_id = ? ORDER BY p.paid_at DESC, p.id DESC`,
-    )
-    .all(customer.id)
-  const reminders = db
-    .prepare('SELECT * FROM reminders WHERE customer_id = ? ORDER BY sent_at DESC, id DESC LIMIT 10')
-    .all(customer.id)
-  const openBills = bills.filter((b) => b.balance > 0.005)
-  const outstanding = round2(openBills.reduce((s, b) => s + b.balance, 0))
-  const overdue = round2(openBills.filter((b) => b.due_date < today).reduce((s, b) => s + b.balance, 0))
-  return { today, customer, bills, payments, reminders, outstanding, overdue }
-}
-
-app.get('/api/customers/:id', (req, res) => {
-  const data = getCustomerData(req.params.id)
+app.get('/api/customers/:id', async (req, res) => {
+  const data = await getCustomerData(req.params.id)
   if (!data) return res.status(404).json({ error: 'Party not found', error_hi: 'पार्टी नहीं मिली' })
   res.json(data)
 })
 
 app.get('/api/customers/:id/statement.pdf', async (req, res) => {
   try {
-    const data = getCustomerData(req.params.id)
+    const data = await getCustomerData(req.params.id)
     if (!data) return res.status(404).json({ error: 'Party not found', error_hi: 'पार्टी नहीं मिली' })
-    const settings = db.prepare('SELECT * FROM settings WHERE id = 1').get() || {
+    const settings = (await db.get('SELECT * FROM settings WHERE id = 1')) || {
       business_name: 'Smart Udhar',
       upi_id: '',
       phone: null,
@@ -382,8 +514,8 @@ app.get('/api/customers/:id/statement.pdf', async (req, res) => {
   }
 })
 
-app.post('/api/customers/:id/bills', (req, res) => {
-  const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(req.params.id)
+app.post('/api/customers/:id/bills', async (req, res) => {
+  const customer = await db.get('SELECT * FROM customers WHERE id = ?', [Number(req.params.id)])
   if (!customer) return res.status(404).json({ error: 'Party not found', error_hi: 'पार्टी नहीं मिली' })
   const billNo = String(req.body.bill_no || '').trim()
   const amount = round2(req.body.amount)
@@ -396,16 +528,17 @@ app.post('/api/customers/:id/bills', (req, res) => {
     return res.status(400).json({ error: 'Bill date and due date are required', error_hi: 'बिल की तारीख और देने की तारीख डालें' })
   }
   if (dueDate < billDate) return res.status(400).json({ error: 'Due date cannot be before bill date', error_hi: 'देने की तारीख बिल की तारीख से पहले नहीं हो सकती' })
-  const dup = db.prepare('SELECT id FROM bills WHERE customer_id = ? AND bill_no = ?').get(customer.id, billNo)
+  const dup = await db.get('SELECT id FROM bills WHERE customer_id = ? AND bill_no = ?', [customer.id, billNo])
   if (dup) return res.status(409).json({ error: `Bill ${billNo} already exists for this party`, error_hi: `इस पार्टी का बिल ${billNo} पहले से है` })
-  const r = db
-    .prepare('INSERT INTO bills (customer_id, bill_no, amount, bill_date, due_date, note) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(customer.id, billNo, amount, billDate, dueDate, note || null)
-  res.status(201).json({ id: Number(r.lastInsertRowid) })
+  const r = await db.run(
+    'INSERT INTO bills (customer_id, bill_no, amount, bill_date, due_date, note) VALUES (?, ?, ?, ?, ?, ?) RETURNING id',
+    [customer.id, billNo, amount, billDate, dueDate, note || null],
+  )
+  res.status(201).json({ id: r.id })
 })
 
-app.post('/api/customers/:id/payments', (req, res) => {
-  const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(req.params.id)
+app.post('/api/customers/:id/payments', async (req, res) => {
+  const customer = await db.get('SELECT * FROM customers WHERE id = ?', [Number(req.params.id)])
   if (!customer) return res.status(404).json({ error: 'Party not found', error_hi: 'पार्टी नहीं मिली' })
   const amount = round2(req.body.amount)
   const method = ['UPI', 'Cash', 'Bank', 'Cheque'].includes(req.body.method) ? req.body.method : 'UPI'
@@ -413,8 +546,7 @@ app.post('/api/customers/:id/payments', (req, res) => {
   const note = String(req.body.note || '').trim()
   if (!(amount > 0)) return res.status(400).json({ error: 'Payment amount must be more than 0', error_hi: 'पैसे 0 से ज़्यादा लिखें' })
 
-  const openBills = billRowsStmt
-    .all()
+  const openBills = (await db.all(BILL_ROWS_SQL))
     .filter((b) => b.customer_id === customer.id)
     .map(withBalance)
     .filter((b) => b.balance > 0.005)
@@ -433,62 +565,59 @@ app.post('/api/customers/:id/payments', (req, res) => {
     })
   }
 
-  const insert = db.prepare(
-    'INSERT INTO payments (customer_id, bill_id, amount, method, paid_at, note) VALUES (?, ?, ?, ?, ?, ?)',
-  )
-  let left = amount
-  const allocations = []
-  db.exec('BEGIN')
-  try {
+  const allocations = await db.tx(async (tx) => {
+    let left = amount
+    const list = []
     for (const bill of targets) {
       if (left <= 0.005) break
       const take = round2(Math.min(left, bill.balance))
-      insert.run(customer.id, bill.id, take, method, paidAt, note || null)
-      allocations.push({ bill_id: bill.id, bill_no: bill.bill_no, amount: take })
+      await tx.run(
+        'INSERT INTO payments (customer_id, bill_id, amount, method, paid_at, note) VALUES (?, ?, ?, ?, ?, ?)',
+        [customer.id, bill.id, take, method, paidAt, note || null],
+      )
+      list.push({ bill_id: bill.id, bill_no: bill.bill_no, amount: take })
       left = round2(left - take)
     }
-    db.exec('COMMIT')
-  } catch (err) {
-    db.exec('ROLLBACK')
-    throw err
-  }
+    return list
+  })
   res.status(201).json({ allocations })
 })
 
-app.post('/api/bills/:id/reminder', (req, res) => {
-  const bill = db.prepare('SELECT * FROM bills WHERE id = ?').get(req.params.id)
+app.post('/api/bills/:id/reminder', async (req, res) => {
+  const bill = await db.get('SELECT * FROM bills WHERE id = ?', [Number(req.params.id)])
   if (!bill) return res.status(404).json({ error: 'Bill not found', error_hi: 'बिल नहीं मिला' })
-  db.prepare('INSERT INTO reminders (customer_id, bill_id, kind, sent_at) VALUES (?, ?, ?, ?)').run(
+  await db.run('INSERT INTO reminders (customer_id, bill_id, kind, sent_at) VALUES (?, ?, ?, ?)', [
     bill.customer_id,
     bill.id,
     'bill',
     new Date().toISOString(),
-  )
+  ])
   res.status(201).json({ ok: true })
 })
 
-app.post('/api/customers/:id/reminder', (req, res) => {
-  const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(req.params.id)
+app.post('/api/customers/:id/reminder', async (req, res) => {
+  const customer = await db.get('SELECT * FROM customers WHERE id = ?', [Number(req.params.id)])
   if (!customer) return res.status(404).json({ error: 'Party not found', error_hi: 'पार्टी नहीं मिली' })
-  db.prepare('INSERT INTO reminders (customer_id, bill_id, kind, sent_at) VALUES (?, ?, ?, ?)').run(
+  await db.run('INSERT INTO reminders (customer_id, bill_id, kind, sent_at) VALUES (?, ?, ?, ?)', [
     customer.id,
     null,
     'statement',
     new Date().toISOString(),
-  )
+  ])
   res.status(201).json({ ok: true })
 })
 
-app.put('/api/settings', (req, res) => {
+app.put('/api/settings', async (req, res) => {
   const businessName = String(req.body.business_name || '').trim()
   const upiId = String(req.body.upi_id || '').trim()
   const phone = String(req.body.phone || '').trim()
   if (!businessName) return res.status(400).json({ error: 'Business name is required', error_hi: 'दुकान का नाम लिखें' })
   if (!upiId) return res.status(400).json({ error: 'UPI ID is required for payment links', error_hi: 'UPI ID डालें, तभी भुगतान लिंक बनेगा' })
-  db.prepare(
+  await db.run(
     `INSERT INTO settings (id, business_name, upi_id, phone) VALUES (1, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET business_name = excluded.business_name, upi_id = excluded.upi_id, phone = excluded.phone`,
-  ).run(businessName, upiId, phone || null)
+    [businessName, upiId, phone || null],
+  )
   res.json({ ok: true })
 })
 
@@ -499,7 +628,14 @@ if (fs.existsSync(dist)) {
   app.get(/^(?!\/api).*/, (req, res) => res.sendFile(path.join(dist, 'index.html')))
 }
 
+// Return JSON errors for any unexpected failure.
+app.use((err, req, res, next) => {
+  console.error(err)
+  if (res.headersSent) return next(err)
+  res.status(500).json({ error: 'Server error', error_hi: 'सर्वर में गड़बड़ी हुई' })
+})
+
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Smart Udhar server running on port ${PORT}`)
-  console.log(`SQLite database: ${DB_PATH}`)
+  console.log(db.kind === 'postgres' ? 'Database: Postgres' : `SQLite database: ${db.path}`)
 })
