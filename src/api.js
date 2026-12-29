@@ -73,6 +73,12 @@ export const api = {
     request(`/api/customers/${customerId}/bills`, { method: 'POST', body: JSON.stringify(body) }),
   addPayment: (customerId, body) =>
     request(`/api/customers/${customerId}/payments`, { method: 'POST', body: JSON.stringify(body) }),
+  updateBill: (billId, body) =>
+    request(`/api/bills/${billId}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteBill: (billId) => request(`/api/bills/${billId}`, { method: 'DELETE' }),
+  updatePayment: (paymentId, body) =>
+    request(`/api/payments/${paymentId}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deletePayment: (paymentId) => request(`/api/payments/${paymentId}`, { method: 'DELETE' }),
   remindBill: (billId) => request(`/api/bills/${billId}/reminder`, { method: 'POST' }),
   remindCustomer: (customerId) => request(`/api/customers/${customerId}/reminder`, { method: 'POST' }),
   saveSettings: (body) => request('/api/settings', { method: 'PUT', body: JSON.stringify(body) }),

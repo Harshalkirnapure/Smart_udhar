@@ -87,14 +87,15 @@ export function CustomerForm({ onDone, onCancel }) {
   )
 }
 
-export function BillForm({ customerId, onDone, onCancel }) {
+export function BillForm({ customerId, bill, onDone, onCancel }) {
   const { t, lang } = useLang()
+  const editing = Boolean(bill)
   const [form, setForm] = useState({
-    bill_no: '',
-    amount: '',
-    bill_date: todayISO(),
-    due_date: addDaysISO(todayISO(), 15),
-    note: '',
+    bill_no: bill ? bill.bill_no : '',
+    amount: bill ? String(bill.amount) : '',
+    bill_date: bill ? bill.bill_date : todayISO(),
+    due_date: bill ? bill.due_date : addDaysISO(todayISO(), 15),
+    note: bill && bill.note ? bill.note : '',
   })
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -107,15 +108,21 @@ export function BillForm({ customerId, onDone, onCancel }) {
     e.preventDefault()
     setBusy(true)
     setError('')
+    const body = {
+      bill_no: form.bill_no,
+      amount: Number(form.amount),
+      bill_date: form.bill_date,
+      due_date: form.due_date,
+      note: form.note,
+    }
     try {
-      await api.addBill(customerId, {
-        bill_no: form.bill_no,
-        amount: Number(form.amount),
-        bill_date: form.bill_date,
-        due_date: form.due_date,
-        note: form.note,
-      })
-      await onDone(t('toast.billAdded', { no: form.bill_no }))
+      if (editing) {
+        await api.updateBill(bill.id, body)
+        await onDone(t('toast.billUpdated', { no: form.bill_no }))
+      } else {
+        await api.addBill(customerId, body)
+        await onDone(t('toast.billAdded', { no: form.bill_no }))
+      }
     } catch (err) {
       setError(errText(err, lang))
       setBusy(false)
@@ -124,6 +131,9 @@ export function BillForm({ customerId, onDone, onCancel }) {
 
   return (
     <form onSubmit={submit} className="space-y-3">
+      {editing && (
+        <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">{t('form.editBillHint')}</p>
+      )}
       <div className="grid grid-cols-2 gap-3">
         <Field label={t('form.billNo')}>
           <input className={inputCls} value={form.bill_no} onChange={set('bill_no')} placeholder={t('form.billNoPh')} autoFocus />
@@ -142,19 +152,29 @@ export function BillForm({ customerId, onDone, onCancel }) {
         <input className={inputCls} value={form.note} onChange={set('note')} placeholder={t('form.notePhBill')} />
       </Field>
       <ErrorBox error={error} />
-      <Actions busy={busy} onCancel={onCancel} label={t('form.addBill')} />
+      <Actions busy={busy} onCancel={onCancel} label={editing ? t('form.saveBillChanges') : t('form.addBill')} />
     </form>
   )
 }
 
-export function PaymentForm({ customerId, bill, onDone, onCancel }) {
+export function PaymentForm({ customerId, bill, payment, onDone, onCancel }) {
   const { t, lang } = useLang()
-  const [form, setForm] = useState({
-    amount: bill ? String(bill.balance) : '',
-    method: 'UPI',
-    paid_at: todayISO(),
-    note: '',
-  })
+  const editing = Boolean(payment)
+  const [form, setForm] = useState(
+    editing
+      ? {
+          amount: String(payment.amount),
+          method: payment.method || 'UPI',
+          paid_at: payment.paid_at || todayISO(),
+          note: payment.note || '',
+        }
+      : {
+          amount: bill ? String(bill.balance) : '',
+          method: 'UPI',
+          paid_at: todayISO(),
+          note: '',
+        },
+  )
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -167,14 +187,24 @@ export function PaymentForm({ customerId, bill, onDone, onCancel }) {
     setBusy(true)
     setError('')
     try {
-      await api.addPayment(customerId, {
-        amount: Number(form.amount),
-        method: form.method,
-        paid_at: form.paid_at,
-        note: form.note,
-        bill_id: bill ? bill.id : undefined,
-      })
-      await onDone(t('toast.paymentSaved'))
+      if (editing) {
+        await api.updatePayment(payment.id, {
+          amount: Number(form.amount),
+          method: form.method,
+          paid_at: form.paid_at,
+          note: form.note,
+        })
+        await onDone(t('toast.paymentUpdated'))
+      } else {
+        await api.addPayment(customerId, {
+          amount: Number(form.amount),
+          method: form.method,
+          paid_at: form.paid_at,
+          note: form.note,
+          bill_id: bill ? bill.id : undefined,
+        })
+        await onDone(t('toast.paymentSaved'))
+      }
     } catch (err) {
       setError(errText(err, lang))
       setBusy(false)
@@ -183,11 +213,17 @@ export function PaymentForm({ customerId, bill, onDone, onCancel }) {
 
   return (
     <form onSubmit={submit} className="space-y-3">
-      <p className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
-        {bill
-          ? t('form.againstBill', { no: bill.bill_no, amount: '₹' + bill.balance.toLocaleString('en-IN') })
-          : t('form.oldestFirst')}
-      </p>
+      {editing && payment.bill_no ? (
+        <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          {t('form.editPaymentHint', { no: payment.bill_no })}
+        </p>
+      ) : (
+        <p className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
+          {bill
+            ? t('form.againstBill', { no: bill.bill_no, amount: '₹' + bill.balance.toLocaleString('en-IN') })
+            : t('form.oldestFirst')}
+        </p>
+      )}
       <div className="grid grid-cols-2 gap-3">
         <Field label={t('form.amountReceived')}>
           <input className={inputCls} value={form.amount} onChange={set('amount')} inputMode="decimal" autoFocus />
@@ -209,7 +245,7 @@ export function PaymentForm({ customerId, bill, onDone, onCancel }) {
         <input className={inputCls} value={form.note} onChange={set('note')} placeholder={t('form.notePhPayment')} />
       </Field>
       <ErrorBox error={error} />
-      <Actions busy={busy} onCancel={onCancel} label={t('form.savePayment')} />
+      <Actions busy={busy} onCancel={onCancel} label={editing ? t('form.savePaymentChanges') : t('form.savePayment')} />
     </form>
   )
 }

@@ -482,6 +482,94 @@ app.post('/api/customers/:id/payments', async (req, res) => {
   res.status(201).json({ allocations })
 })
 
+app.put('/api/bills/:id', async (req, res) => {
+  const bill = await billsCol.findOne({ _id: Number(req.params.id) })
+  if (!bill) return res.status(404).json({ error: 'Bill not found', error_hi: 'बिल नहीं मिला' })
+  const billNo = String(req.body.bill_no || '').trim()
+  const amount = round2(req.body.amount)
+  const billDate = String(req.body.bill_date || '')
+  const dueDate = String(req.body.due_date || '')
+  const note = String(req.body.note || '').trim()
+  if (!billNo) return res.status(400).json({ error: 'Bill number is required', error_hi: 'बिल नंबर लिखें' })
+  if (!(amount > 0)) return res.status(400).json({ error: 'Amount must be more than 0', error_hi: 'रकम 0 से ज़्यादा होनी चाहिए' })
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(billDate) || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+    return res.status(400).json({ error: 'Bill date and due date are required', error_hi: 'बिल की तारीख और देने की तारीख डालें' })
+  }
+  if (dueDate < billDate) return res.status(400).json({ error: 'Due date cannot be before bill date', error_hi: 'देने की तारीख बिल की तारीख से पहले नहीं हो सकती' })
+  const dup = await billsCol.findOne({ customer_id: bill.customer_id, bill_no: billNo, _id: { $ne: bill._id } })
+  if (dup) return res.status(409).json({ error: `Bill ${billNo} already exists for this party`, error_hi: `इस पार्टी का बिल ${billNo} पहले से है` })
+  const paidRows = await paymentsCol
+    .aggregate([{ $match: { bill_id: bill._id } }, { $group: { _id: null, sum: { $sum: '$amount' } } }])
+    .toArray()
+  const paid = round2(paidRows[0]?.sum || 0)
+  if (amount < paid - 0.005) {
+    return res.status(400).json({
+      error: `Amount cannot be less than the paid amount (₹${paid.toFixed(0)})`,
+      error_hi: `रकम मिले पैसों (₹${paid.toFixed(0)}) से कम नहीं हो सकती`,
+    })
+  }
+  await billsCol.updateOne(
+    { _id: bill._id },
+    { $set: { bill_no: billNo, amount, bill_date: billDate, due_date: dueDate, note: note || null } },
+  )
+  res.json({ ok: true })
+})
+
+app.delete('/api/bills/:id', async (req, res) => {
+  const bill = await billsCol.findOne({ _id: Number(req.params.id) })
+  if (!bill) return res.status(404).json({ error: 'Bill not found', error_hi: 'बिल नहीं मिला' })
+  const payCount = await paymentsCol.countDocuments({ bill_id: bill._id })
+  if (payCount > 0) {
+    return res.status(409).json({
+      error: 'This bill has payments. Delete those payments first.',
+      error_hi: 'इस बिल में पैसे जुड़े हैं। पहले उन पैसे को हटाएं।',
+    })
+  }
+  await billsCol.deleteOne({ _id: bill._id })
+  res.json({ ok: true })
+})
+
+app.put('/api/payments/:id', async (req, res) => {
+  const payment = await paymentsCol.findOne({ _id: Number(req.params.id) })
+  if (!payment) return res.status(404).json({ error: 'Payment not found', error_hi: 'पैसे का रिकॉर्ड नहीं मिला' })
+  const amount = round2(req.body.amount)
+  const method = ['UPI', 'Cash', 'Bank', 'Cheque'].includes(req.body.method) ? req.body.method : payment.method
+  const paidAt = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body.paid_at || '')) ? req.body.paid_at : payment.paid_at
+  const note = String(req.body.note || '').trim()
+  if (!(amount > 0)) return res.status(400).json({ error: 'Payment amount must be more than 0', error_hi: 'पैसे 0 से ज़्यादा लिखें' })
+  if (payment.bill_id != null) {
+    const bill = await billsCol.findOne({ _id: payment.bill_id })
+    if (bill) {
+      const otherRows = await paymentsCol
+        .aggregate([
+          { $match: { bill_id: bill._id, _id: { $ne: payment._id } } },
+          { $group: { _id: null, sum: { $sum: '$amount' } } },
+        ])
+        .toArray()
+      const otherPaid = round2(otherRows[0]?.sum || 0)
+      if (amount + otherPaid > bill.amount + 0.005) {
+        const left = Math.max(0, round2(bill.amount - otherPaid))
+        return res.status(400).json({
+          error: `Payment is more than the bill amount (max ₹${left.toFixed(0)})`,
+          error_hi: `बिल की रकम से ज़्यादा पैसे नहीं लिख सकते (ज़्यादा से ज़्यादा ₹${left.toFixed(0)})`,
+        })
+      }
+    }
+  }
+  await paymentsCol.updateOne(
+    { _id: payment._id },
+    { $set: { amount, method, paid_at: paidAt, note: note || null } },
+  )
+  res.json({ ok: true })
+})
+
+app.delete('/api/payments/:id', async (req, res) => {
+  const payment = await paymentsCol.findOne({ _id: Number(req.params.id) })
+  if (!payment) return res.status(404).json({ error: 'Payment not found', error_hi: 'पैसे का रिकॉर्ड नहीं मिला' })
+  await paymentsCol.deleteOne({ _id: payment._id })
+  res.json({ ok: true })
+})
+
 app.post('/api/bills/:id/reminder', async (req, res) => {
   const bill = await billsCol.findOne({ _id: Number(req.params.id) })
   if (!bill) return res.status(404).json({ error: 'Bill not found', error_hi: 'बिल नहीं मिला' })

@@ -380,6 +380,7 @@ export default function App() {
             }
             onSendBillReminder={sendBillReminder}
             onShareStatementPdf={shareStatementPdf}
+            onChanged={afterChange}
             summary={selectedSummary}
           />
         )}
